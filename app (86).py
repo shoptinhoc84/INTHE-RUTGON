@@ -94,8 +94,8 @@ def detect_inner_photo_rect(img: np.ndarray):
 
 def auto_straighten_and_crop(
     pil_img: Image.Image,
-    target_w_px=584,
-    target_h_px=892,
+    target_w_px=600,
+    target_h_px=900,
     auto_trim_scan=True,
     face_center=True
 ) -> Image.Image:
@@ -316,7 +316,7 @@ def set_exact_row_height(row, height_cm: float):
     trHeight.set(qn("w:hRule"), "exact")
     trPr.append(trHeight)
 
-def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
+def build_cards_docx(cards_data: list, course_override: str = "", photo_size: str = "4x6") -> io.BytesIO:
     doc = docx.Document()
     sec = doc.sections[0]
     sec.page_width = Cm(21.0)
@@ -332,8 +332,8 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
     gap_w = 0.80
     body_h = 4.60
 
-    pic_w = 2.92
-    pic_h = 4.46
+    # Chỉ khóa chiều rộng (width) để python-docx tự giữ nguyên tỉ lệ gốc, không méo mặt
+    pic_w = 2.92 if photo_size == "4x6" else 2.92
 
     table = doc.add_table(rows=0, cols=5)
     table.alignment = WD_TABLE_ALIGNMENT.CENTER
@@ -418,7 +418,7 @@ def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
                 img_buf = io.BytesIO()
                 student["image"].save(img_buf, format="PNG")
                 img_buf.seek(0)
-                p_img.add_run().add_picture(img_buf, width=Cm(pic_w), height=Cm(pic_h))
+                p_img.add_run().add_picture(img_buf, width=Cm(pic_w))
             else:
                 r_noimg = p_img.add_run("(Chưa có ảnh)")
                 r_noimg.font.size = Pt(9)
@@ -478,6 +478,12 @@ st.caption("Tự động đọc danh sách Excel • Quét khớp tên ảnh •
 
 with st.sidebar:
     st.header("⚙️ Cấu hình xử lý")
+    photo_size = st.radio(
+        "Chọn tỉ lệ ảnh thẻ (không bị méo mặt):",
+        options=["4x6", "3x4"],
+        format_func=lambda x: "4x6 (tỉ lệ 2:3 chuẩn)" if x == "4x6" else "3x4 (tỉ lệ 3:4 chuẩn)",
+        index=0
+    )
     course_override = st.text_input(
         "Tên Hạng / Khóa in trên thẻ (Để trống = tự lấy từ Excel)",
         value="",
@@ -486,6 +492,11 @@ with st.sidebar:
     auto_trim = st.checkbox("Tự động cắt viền scan & xoay thẳng ảnh xéo", value=True)
     face_center = st.checkbox("Tự động nhận diện khuôn mặt để căn chuẩn", value=True)
     only_matched = st.checkbox("Chỉ xuất những học viên đã có ảnh", value=False)
+
+if photo_size == "3x4":
+    TARGET_W_PX, TARGET_H_PX = 600, 800
+else:
+    TARGET_W_PX, TARGET_H_PX = 600, 900
 
 col1, col2 = st.columns(2)
 
@@ -554,8 +565,8 @@ if not df_students.empty:
             raw_filename, raw_pil = matched_entry
             cropped_pil = auto_straighten_and_crop(
                 raw_pil,
-                target_w_px=584,
-                target_h_px=892,
+                target_w_px=TARGET_W_PX,
+                target_h_px=TARGET_H_PX,
                 auto_trim_scan=auto_trim,
                 face_center=face_center
             )
@@ -595,15 +606,19 @@ if not df_students.empty:
 
     preview_items = [c for c in cards_data if c["image"] is not None][:6]
     if preview_items:
-        st.write("**Xem trước ảnh sau khi tự động nắn thẳng & crop chuẩn khung thẻ:**")
+        st.write(f"**Xem trước ảnh sau khi tự động nắn thẳng & crop chuẩn tỉ lệ {photo_size}:**")
         cols = st.columns(len(preview_items))
         for col, item in zip(cols, preview_items):
             with col:
-                st.image(item["image"], caption=f"{item['name']}\n({clean_course_label(course_override) if course_override.strip() else clean_course_label(item['course'])})", use_container_width=True)
+                st.image(
+                    item["image"],
+                    caption=f"{item['name']}\n({clean_course_label(course_override) if course_override.strip() else clean_course_label(item['course'])})",
+                    use_container_width=True
+                )
 
     if cards_data:
-        docx_bytes = build_cards_docx(cards_data, course_override=course_override)
-        out_name = f"THE_HOC_VIEN_{(course_override or selected_sheet).replace(' ', '_')}.docx"
+        docx_bytes = build_cards_docx(cards_data, course_override=course_override, photo_size=photo_size)
+        out_name = f"THE_HOC_VIEN_{(course_override or selected_sheet).replace(' ', '_')}_{photo_size}.docx"
         st.download_button(
             label="📥 TẢI FILE WORD (.DOCX) ĐỂ IN THẺ NGAY",
             data=docx_bytes,
