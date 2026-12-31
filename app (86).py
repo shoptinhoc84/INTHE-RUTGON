@@ -1,614 +1,477 @@
-import io
-import os
-import re
-import unicodedata
-import zipfile
-import cv2
-import numpy as np
-import pandas as pd
 import streamlit as st
-from PIL import Image
-import docx
-from docx.shared import Cm, Pt, RGBColor
-from docx.enum.text import WD_ALIGN_PARAGRAPH
-from docx.enum.table import WD_TABLE_ALIGNMENT, WD_ALIGN_VERTICAL
-from docx.oxml import OxmlElement
-from docx.oxml.ns import qn
+import streamlit.components.v1 as components
 
 st.set_page_config(
-    page_title="Tạo Thẻ Học Viên Tự Động - Nguyễn Trình",
-    page_icon="🪪",
-    layout="wide"
+    page_title="HỆ THỐNG XẾP IN HỒ SƠ CAO CẤP SMART STUDIO (16 NGƯỜI)",
+    layout="wide",
+    page_icon="📸",
+    initial_sidebar_state="collapsed",
 )
 
-# ==========================================
-# 1. XỬ LÝ CHUẨN HÓA TÊN & KHỚP ẢNH
-# ==========================================
-def normalize_name(text: str) -> str:
-    if not text:
-        return ""
-    text = os.path.splitext(str(text))[0]
-    text = re.sub(r"^[\d\s\.\-\_]+", "", text)
-    text = unicodedata.normalize("NFC", text).strip().upper()
-    text = re.sub(r"\s+", " ", text)
-    return text
-
-def remove_accents(text: str) -> str:
-    text = text.replace("Đ", "D").replace("đ", "d")
-    nfkd = unicodedata.normalize("NFKD", text)
-    return "".join([c for c in nfkd if not unicodedata.combining(c)]).upper()
-
-def clean_course_label(raw_val: str) -> str:
-    s = re.sub(r"\s+", " ", str(raw_val or "")).strip()
-    if not s or s.lower() == "nan":
-        return "CE-16"
-    s = re.sub(r"\.20\d{2}$", "", s)
-    s = s.replace(".", "-").upper()
-    s = re.sub(r"\s+(T2|T3|T4|T5|T6|T7|CN).*$", "", s, flags=re.IGNORECASE).strip()
-    return s
-
-# ==========================================
-# 2. TỰ ĐỘNG XOAY THẲNG & CROP CHUẨN KHUNG ẢNH THẺ
-# ==========================================
-def load_face_cascade():
-    data_obj = getattr(cv2, "data", None)
-    cascade_dir = getattr(data_obj, "haarcascades", None) if data_obj is not None else None
-    candidates = []
-    if cascade_dir:
-        candidates.append(os.path.join(cascade_dir, "haarcascade_frontalface_default.xml"))
-    candidates.append("haarcascade_frontalface_default.xml")
-
-    for path in candidates:
-        if path and os.path.exists(path):
-            cascade = cv2.CascadeClassifier(path)
-            if not cascade.empty():
-                return cascade
-    return None
-
-def rotate_image_white_bg(img: np.ndarray, angle_deg: float) -> np.ndarray:
-    h, w = img.shape[:2]
-    M = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), angle_deg, 1.0)
-    return cv2.warpAffine(img, M, (w, h), flags=cv2.INTER_CUBIC, borderValue=(255, 255, 255))
-
-def detect_inner_photo_rect(img: np.ndarray):
-    h, w = img.shape[:2]
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    blur = cv2.GaussianBlur(gray, (5, 5), 0)
-
-    edges = cv2.Canny(blur, 30, 100)
-    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7))
-    closed = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel, iterations=2)
-
-    contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    best_rect = None
-    best_area = 0
-    for c in contours:
-        x, y, bw, bh = cv2.boundingRect(c)
-        area = bw * bh
-        ratio = area / float(w * h)
-        aspect = bw / float(max(bh, 1))
-        if 0.25 < ratio < 0.92 and 0.50 < aspect < 0.95 and area > best_area:
-            best_area = area
-            best_rect = (c, (x, y, bw, bh))
-    return best_rect
-
-def auto_straighten_and_crop(
-    pil_img: Image.Image,
-    target_w_px=584,
-    target_h_px=892,
-    auto_trim_scan=True,
-    face_center=True
-) -> Image.Image:
-    img = cv2.cvtColor(np.array(pil_img.convert("RGB")), cv2.COLOR_RGB2BGR)
-    h, w = img.shape[:2]
-
-    if auto_trim_scan:
-        found = detect_inner_photo_rect(img)
-        if found is not None:
-            c, (x, y, bw, bh) = found
-            rect = cv2.minAreaRect(c)
-            (_, _), (rw, rh), angle = rect
-            skew = angle if rw < rh else angle + 90
-            if skew > 45:
-                skew -= 90
-            elif skew < -45:
-                skew += 90
-
-            if 0.3 <= abs(skew) <= 25.0:
-                img = rotate_image_white_bg(img, skew)
-                found2 = detect_inner_photo_rect(img)
-                if found2 is not None:
-                    _, (x, y, bw, bh) = found2
-
-            pad_x = int(bw * 0.04)
-            pad_y = int(bh * 0.04)
-            x1 = max(0, x + pad_x)
-            y1 = max(0, y + pad_y)
-            x2 = min(w, x + bw - pad_x)
-            y2 = min(h, y + bh - pad_y)
-            if (x2 - x1) > 60 and (y2 - y1) > 60:
-                img = img[y1:y2, x1:x2]
-
-    ch, cw = img.shape[:2]
-    target_ratio = target_w_px / float(target_h_px)
-    cropped = None
-
-    if face_center:
-        face_cascade = load_face_cascade()
-        if face_cascade is not None:
-            f_gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-            faces = face_cascade.detectMultiScale(
-                f_gray, scaleFactor=1.1, minNeighbors=5, minSize=(int(cw * 0.14), int(ch * 0.14))
-            )
-            if len(faces) > 0:
-                fx, fy, fw, fh = max(faces, key=lambda f: f[2] * f[3])
-                face_cx = fx + fw / 2.0
-                face_cy = fy + fh * 0.45
-
-                ideal_h = int(fh * 2.38)
-                ideal_w = int(ideal_h * target_ratio)
-
-                if ideal_w > cw or ideal_h > ch:
-                    if cw / float(ch) > target_ratio:
-                        crop_h = ch
-                        crop_w = int(crop_h * target_ratio)
-                    else:
-                        crop_w = cw
-                        crop_h = int(crop_w / target_ratio)
-                else:
-                    crop_w = ideal_w
-                    crop_h = ideal_h
-
-                x1 = int(np.clip(face_cx - crop_w / 2.0, 0, max(0, cw - crop_w)))
-                y1 = int(np.clip(face_cy - crop_h * 0.42, 0, max(0, ch - crop_h)))
-                cropped = img[y1:y1 + crop_h, x1:x1 + crop_w]
-
-    if cropped is None:
-        if cw / float(ch) > target_ratio:
-            crop_h = ch
-            crop_w = int(crop_h * target_ratio)
-            x1 = (cw - crop_w) // 2
-            cropped = img[:, x1:x1 + crop_w]
-        else:
-            crop_w = cw
-            crop_h = int(crop_w / target_ratio)
-            y1 = (ch - crop_h) // 2
-            cropped = img[y1:y1 + crop_h, :]
-
-    resized = cv2.resize(cropped, (target_w_px, target_h_px), interpolation=cv2.INTER_LANCZOS4)
-    return Image.fromarray(cv2.cvtColor(resized, cv2.COLOR_BGR2RGB))
-
-# ==========================================
-# 3. ĐỌC FILE EXCEL LINH HOẠT
-# ==========================================
-def load_student_excel(uploaded_excel, sheet_name: str) -> pd.DataFrame:
-    df_raw = pd.read_excel(uploaded_excel, sheet_name=sheet_name, header=None)
-    header_row = 0
-    for idx, row in df_raw.iterrows():
-        row_str = " ".join([str(v).lower() for v in row.values if pd.notna(v)])
-        if "họ tên" in row_str or "họ và tên" in row_str:
-            header_row = idx
-            break
-
-    df = pd.read_excel(uploaded_excel, sheet_name=sheet_name, header=header_row)
-    df.columns = [str(c).strip() for c in df.columns]
-
-    name_col = None
-    for c in df.columns:
-        cl = c.lower()
-        if "họ tên" in cl or "họ và tên" in cl:
-            name_col = c
-            break
-    if not name_col:
-        return pd.DataFrame()
-
-    class_col = None
-    for key in ["hạng đào tạo", "khóa học", "hạng", "khóa"]:
-        for c in df.columns:
-            if key in c.lower():
-                class_col = c
-                break
-        if class_col:
-            break
-
-    result = pd.DataFrame()
-    result["Họ và tên"] = df[name_col].dropna().astype(str).str.strip()
-    result = result[result["Họ và tên"] != ""].copy()
-    result["Họ và tên"] = result["Họ và tên"].str.upper()
-
-    if class_col:
-        raw_class = df.loc[result.index, class_col].fillna("").astype(str).str.strip()
-        result["Hạng_Khóa"] = raw_class.apply(clean_course_label)
-    else:
-        result["Hạng_Khóa"] = "CE-16"
-
-    result.reset_index(drop=True, inplace=True)
-    return result
-
-# ==========================================
-# 4. TẠO FILE WORD (DOCX) CỐ ĐỊNH KHUNG & KHÔNG ĐÈ VIỀN
-# ==========================================
-def cm_to_dxa(cm_val: float) -> int:
-    return int(round(cm_val * 566.929))
-
-def set_fixed_table_layout(table, col_widths_cm: list):
-    tblPr = table._tbl.tblPr
-    for old in tblPr.findall(qn("w:tblW")):
-        tblPr.remove(old)
-    tblW = OxmlElement("w:tblW")
-    tblW.set(qn("w:w"), str(sum(cm_to_dxa(w) for w in col_widths_cm)))
-    tblW.set(qn("w:type"), "dxa")
-    tblPr.append(tblW)
-
-    for old in tblPr.findall(qn("w:tblLayout")):
-        tblPr.remove(old)
-    tblLayout = OxmlElement("w:tblLayout")
-    tblLayout.set(qn("w:type"), "fixed")
-    tblPr.append(tblLayout)
-
-    for old in tblPr.findall(qn("w:tblCellMar")):
-        tblPr.remove(old)
-    tblCellMar = OxmlElement("w:tblCellMar")
-    for m in ("top", "bottom", "left", "right"):
-        node = OxmlElement(f"w:{m}")
-        node.set(qn("w:w"), "0")
-        node.set(qn("w:type"), "dxa")
-        tblCellMar.append(node)
-    tblPr.append(tblCellMar)
-
-    tblGrid = table._tbl.tblGrid
-    for child in list(tblGrid):
-        tblGrid.remove(child)
-    for w in col_widths_cm:
-        gridCol = OxmlElement("w:gridCol")
-        gridCol.set(qn("w:w"), str(cm_to_dxa(w)))
-        tblGrid.append(gridCol)
-
-def set_cell_width_dxa(cell, width_cm: float):
-    tcPr = cell._tc.get_or_add_tcPr()
-    for old in tcPr.findall(qn("w:tcW")):
-        tcPr.remove(old)
-    tcW = OxmlElement("w:tcW")
-    tcW.set(qn("w:w"), str(cm_to_dxa(width_cm)))
-    tcW.set(qn("w:type"), "dxa")
-    tcPr.append(tcW)
-
-def set_cell_border(cell, **kwargs):
-    tc = cell._tc
-    tcPr = tc.get_or_add_tcPr()
-    for old in tcPr.findall(qn("w:tcBorders")):
-        tcPr.remove(old)
-    tcBorders = OxmlElement("w:tcBorders")
-    tcPr.append(tcBorders)
-    for edge in ("top", "left", "bottom", "right"):
-        edge_data = kwargs.get(edge)
-        if edge_data:
-            tag = f"w:{edge}"
-            element = OxmlElement(tag)
-            tcBorders.append(element)
-            for key in ["sz", "val", "color", "space"]:
-                if key in edge_data:
-                    element.set(qn(f"w:{key}"), str(edge_data[key]))
-
-def set_cell_margins(cell, top=0, bottom=0, left=0, right=0):
-    tc = cell._tc
-    tcPr = tc.get_or_add_tcPr()
-    for old in tcPr.findall(qn("w:tcMar")):
-        tcPr.remove(old)
-    tcMar = OxmlElement("w:tcMar")
-    for m, val in [("top", top), ("bottom", bottom), ("left", left), ("right", right)]:
-        node = OxmlElement(f"w:{m}")
-        node.set(qn("w:w"), str(val))
-        node.set(qn("w:type"), "dxa")
-        tcMar.append(node)
-    tcPr.append(tcMar)
-
-def prevent_row_split(row):
-    trPr = row._tr.get_or_add_trPr()
-    trPr.append(OxmlElement("w:cantSplit"))
-
-def set_exact_row_height(row, height_cm: float):
-    trPr = row._tr.get_or_add_trPr()
-    for old in trPr.findall(qn("w:trHeight")):
-        trPr.remove(old)
-    trHeight = OxmlElement("w:trHeight")
-    trHeight.set(qn("w:val"), str(cm_to_dxa(height_cm)))
-    trHeight.set(qn("w:hRule"), "exact")
-    trPr.append(trHeight)
-
-def build_cards_docx(cards_data: list, course_override: str = "") -> io.BytesIO:
-    doc = docx.Document()
-    sec = doc.sections[0]
-    sec.page_width = Cm(21.0)
-    sec.page_height = Cm(29.7)
-    sec.top_margin = Cm(0.75)
-    sec.bottom_margin = Cm(0.75)
-    sec.left_margin = Cm(0.8)
-    sec.right_margin = Cm(0.8)
-
-    img_cell_w = 3.04
-    txt_cell_w = 6.26
-    card_w = img_cell_w + txt_cell_w
-    gap_w = 0.80
-    body_h = 4.60
-
-    pic_w = 2.92
-    pic_h = 4.46
-
-    table = doc.add_table(rows=0, cols=5)
-    table.alignment = WD_TABLE_ALIGNMENT.CENTER
-    table.autofit = False
-    set_fixed_table_layout(table, [img_cell_w, txt_cell_w, gap_w, img_cell_w, txt_cell_w])
-
-    b_solid = {"sz": 8, "val": "single", "color": "000000", "space": 0}
-    b_none = {"sz": 0, "val": "none", "color": "auto", "space": 0}
-
-    for i in range(0, len(cards_data), 2):
-        r_head = table.add_row()
-        r_body = table.add_row()
-        prevent_row_split(r_head)
-        prevent_row_split(r_body)
-        set_exact_row_height(r_head, 1.15)
-        set_exact_row_height(r_body, body_h)
-
-        set_cell_width_dxa(r_head.cells[2], gap_w)
-        set_cell_width_dxa(r_body.cells[2], gap_w)
-        set_cell_border(r_head.cells[2], top=b_none, bottom=b_none, left=b_none, right=b_none)
-        set_cell_border(r_body.cells[2], top=b_none, bottom=b_none, left=b_none, right=b_none)
-
-        for pair_idx, start_col in enumerate([0, 3]):
-            item_idx = i + pair_idx
-            c_h_left = r_head.cells[start_col]
-            c_h_right = r_head.cells[start_col + 1]
-            c_img = r_body.cells[start_col]
-            c_txt = r_body.cells[start_col + 1]
-
-            if item_idx >= len(cards_data):
-                set_cell_width_dxa(c_h_left, img_cell_w)
-                set_cell_width_dxa(c_h_right, txt_cell_w)
-                set_cell_width_dxa(c_img, img_cell_w)
-                set_cell_width_dxa(c_txt, txt_cell_w)
-                for c_empty in (c_h_left, c_h_right, c_img, c_txt):
-                    set_cell_border(c_empty, top=b_none, bottom=b_none, left=b_none, right=b_none)
-                continue
-
-            c_head = c_h_left.merge(c_h_right)
-            set_cell_width_dxa(c_head, card_w)
-            set_cell_width_dxa(c_img, img_cell_w)
-            set_cell_width_dxa(c_txt, txt_cell_w)
-
-            student = cards_data[item_idx]
-            full_name = student["name"]
-            hang_text = clean_course_label(course_override) if course_override.strip() else clean_course_label(student["course"])
-
-            set_cell_border(c_head, top=b_solid, left=b_solid, right=b_solid, bottom=b_solid)
-            set_cell_margins(c_head, top=20, bottom=20, left=40, right=40)
-            c_head.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
-
-            p1 = c_head.paragraphs[0]
-            p1.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            p1.paragraph_format.space_before = Pt(0)
-            p1.paragraph_format.space_after = Pt(1)
-            p1.paragraph_format.line_spacing = 1.05
-            r1 = p1.add_run("TRUNG TÂM GDNN VÀ SHLX")
-            r1.font.name = "Times New Roman"
-            r1.font.size = Pt(10.5)
-            r1.bold = True
-
-            p2 = c_head.add_paragraph()
-            p2.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            p2.paragraph_format.space_before = Pt(0)
-            p2.paragraph_format.space_after = Pt(0)
-            p2.paragraph_format.line_spacing = 1.05
-            r2 = p2.add_run("NGUYỄN TRÌNH")
-            r2.font.name = "Times New Roman"
-            r2.font.size = Pt(10.5)
-            r2.bold = True
-
-            set_cell_border(c_img, top=b_solid, left=b_solid, bottom=b_solid, right=b_solid)
-            set_cell_margins(c_img, top=25, bottom=25, left=25, right=25)
-            c_img.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
-
-            p_img = c_img.paragraphs[0]
-            p_img.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            p_img.paragraph_format.space_before = Pt(0)
-            p_img.paragraph_format.space_after = Pt(0)
-            p_img.paragraph_format.line_spacing = 1.0
-            if student["image"] is not None:
-                img_buf = io.BytesIO()
-                student["image"].save(img_buf, format="PNG")
-                img_buf.seek(0)
-                p_img.add_run().add_picture(img_buf, width=Cm(pic_w), height=Cm(pic_h))
-            else:
-                r_noimg = p_img.add_run("(Chưa có ảnh)")
-                r_noimg.font.size = Pt(9)
-                r_noimg.italic = True
-
-            set_cell_border(c_txt, top=b_solid, left=b_solid, bottom=b_solid, right=b_solid)
-            set_cell_margins(c_txt, top=40, bottom=40, left=50, right=50)
-            c_txt.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
-
-            p_t1 = c_txt.paragraphs[0]
-            p_t1.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            p_t1.paragraph_format.space_before = Pt(0)
-            p_t1.paragraph_format.space_after = Pt(8)
-            rt1 = p_t1.add_run("HỌC VIÊN TẬP LÁI XE")
-            rt1.font.name = "Times New Roman"
-            rt1.font.size = Pt(13.5)
-            rt1.bold = True
-
-            name_font_pt = 15.0 if len(full_name) <= 17 else (13.0 if len(full_name) <= 22 else 11.5)
-            p_t2 = c_txt.add_paragraph()
-            p_t2.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            p_t2.paragraph_format.space_before = Pt(0)
-            p_t2.paragraph_format.space_after = Pt(8)
-            rt2 = p_t2.add_run(full_name)
-            rt2.font.name = "Times New Roman"
-            rt2.font.size = Pt(name_font_pt)
-            rt2.bold = True
-            rt2.font.color.rgb = RGBColor(0, 0, 0)
-
-            hang_full = f"TẬP LÁI XE HẠNG: {hang_text}"
-            hang_font_pt = 12.5 if len(hang_full) <= 23 else 11.0
-            p_t3 = c_txt.add_paragraph()
-            p_t3.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            p_t3.paragraph_format.space_before = Pt(0)
-            p_t3.paragraph_format.space_after = Pt(0)
-            rt3 = p_t3.add_run(hang_full)
-            rt3.font.name = "Times New Roman"
-            rt3.font.size = Pt(hang_font_pt)
-            rt3.bold = True
-
-        r_gap = table.add_row()
-        set_exact_row_height(r_gap, 0.28)
-        for col_i, w_val in enumerate([img_cell_w, txt_cell_w, gap_w, img_cell_w, txt_cell_w]):
-            set_cell_width_dxa(r_gap.cells[col_i], w_val)
-            set_cell_border(r_gap.cells[col_i], top=b_none, bottom=b_none, left=b_none, right=b_none)
-
-    out = io.BytesIO()
-    doc.save(out)
-    out.seek(0)
-    return out
-
-# ==========================================
-# 5. GIAO DIỆN STREAMLIT
-# ==========================================
-st.title("🪪 TẠO THẺ HỌC VIÊN TẬP LÁI XE TỰ ĐỘNG")
-st.caption("Tự động đọc danh sách Excel • Quét khớp tên ảnh • Xoay thẳng & Crop lọt lòng chuẩn khung Nguyễn Trình")
-
-with st.sidebar:
-    st.header("⚙️ Cấu hình xử lý")
-    course_override = st.text_input(
-        "Tên Hạng / Khóa in trên thẻ (Để trống = tự lấy từ Excel)",
-        value="",
-        placeholder="Ví dụ: CE-16 hoặc B01-K19"
-    )
-    auto_trim = st.checkbox("Tự động cắt viền scan & xoay thẳng ảnh xéo", value=True)
-    face_center = st.checkbox("Tự động nhận diện khuôn mặt để căn chuẩn", value=True)
-    only_matched = st.checkbox("Chỉ xuất những học viên đã có ảnh", value=False)
-
-col1, col2 = st.columns(2)
-
-with col1:
-    st.subheader("1️⃣ Tải danh sách Excel")
-    excel_file = st.file_uploader("Chọn file Excel (.xlsx, .xls)", type=["xlsx", "xls"])
-    selected_sheet = None
-    df_students = pd.DataFrame()
-
-    if excel_file:
-        xls = pd.ExcelFile(excel_file)
-        default_idx = 0
-        for idx, s in enumerate(xls.sheet_names):
-            if s.lower() in ["danh_sach", "phan_cong_gv"]:
-                default_idx = idx
-                break
-        selected_sheet = st.selectbox("Chọn Sheet danh sách:", xls.sheet_names, index=default_idx)
-        df_students = load_student_excel(excel_file, selected_sheet)
-        st.success(f"Đã đọc được **{len(df_students)}** học viên từ sheet `{selected_sheet}`.")
-
-with col2:
-    st.subheader("2️⃣ Tải thư mục ảnh học viên")
-    uploaded_files = st.file_uploader(
-        "Chọn nhiều file ảnh (JPG, PNG, WEBP) hoặc 1 file ZIP nén thư mục ảnh",
-        type=["jpg", "jpeg", "png", "webp", "zip"],
-        accept_multiple_files=True
-    )
-
-image_dict_exact = {}
-image_dict_no_accent = {}
-
-if uploaded_files:
-    for uf in uploaded_files:
-        if uf.name.lower().endswith(".zip"):
-            with zipfile.ZipFile(uf) as z:
-                for zname in z.namelist():
-                    if zname.lower().endswith((".jpg", ".jpeg", ".png", ".webp")) and not os.path.basename(zname).startswith("."):
-                        base_name = os.path.basename(zname)
-                        norm = normalize_name(base_name)
-                        pil = Image.open(io.BytesIO(z.read(zname)))
-                        image_dict_exact[norm] = (base_name, pil)
-                        image_dict_no_accent[remove_accents(norm)] = (base_name, pil)
-        else:
-            norm = normalize_name(uf.name)
-            pil = Image.open(uf)
-            image_dict_exact[norm] = (uf.name, pil)
-            image_dict_no_accent[remove_accents(norm)] = (uf.name, pil)
-
-    st.info(f"📸 Đã nạp **{len(image_dict_exact)}** ảnh học viên sẵn sàng ghép tự động.")
-
-if not df_students.empty:
-    st.divider()
-    st.subheader("3️⃣ Kiểm tra ghép ảnh & Xuất file Word in thẻ")
-
-    cards_data = []
-    matched_count = 0
-
-    for _, row in df_students.iterrows():
-        st_name = row["Họ và tên"]
-        st_course = row["Hạng_Khóa"]
-        norm_st = normalize_name(st_name)
-
-        matched_entry = image_dict_exact.get(norm_st) or image_dict_no_accent.get(remove_accents(norm_st))
-        if matched_entry:
-            matched_count += 1
-            raw_filename, raw_pil = matched_entry
-            cropped_pil = auto_straighten_and_crop(
-                raw_pil,
-                target_w_px=584,
-                target_h_px=892,
-                auto_trim_scan=auto_trim,
-                face_center=face_center
-            )
-            cards_data.append({
-                "name": st_name,
-                "course": st_course,
-                "file": raw_filename,
-                "image": cropped_pil,
-                "status": "✅ Đã ghép"
-            })
-        else:
-            if not only_matched:
-                cards_data.append({
-                    "name": st_name,
-                    "course": st_course,
-                    "file": "—",
-                    "image": None,
-                    "status": "⚠️ Thiếu ảnh"
-                })
-
-    c_stat1, c_stat2, c_stat3 = st.columns(3)
-    c_stat1.metric("Tổng học viên trong Excel", len(df_students))
-    c_stat2.metric("Đã ghép khớp ảnh", matched_count)
-    c_stat3.metric("Chưa có ảnh", len(df_students) - matched_count)
-
-    summary_df = pd.DataFrame([
-        {
-            "STT": idx + 1,
-            "Họ và tên": c["name"],
-            "Hạng/Khóa": clean_course_label(course_override) if course_override.strip() else clean_course_label(c["course"]),
-            "File ảnh khớp": c["file"],
-            "Trạng thái": c["status"]
+st.markdown("""
+<style>
+    [data-testid="stHeader"] {display: none;}
+    [data-testid="stMainBlockContainer"] {padding-top: 1rem;}
+    iframe {width: 100%; border: 0;}
+</style>
+""", unsafe_allow_html=True)
+
+html_code = """<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <style>
+        body { 
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; 
+            background: linear-gradient(135deg, #fdfbfb 0%, #ebedee 100%); 
+            display: flex; justify-content: center; align-items: flex-start; 
+            min-height: auto; margin: 0; padding: 10px 0;
         }
-        for idx, c in enumerate(cards_data)
-    ])
-    st.dataframe(summary_df, use_container_width=True, height=250)
+        .container { 
+            background: #ffffff; padding: 25px 35px; border-radius: 20px; 
+            box-shadow: 0 10px 30px rgba(0,0,0,0.08); max-width: 850px; width: 100%; text-align: center;
+            margin-top: 0;
+        }
+        h2 { color: #2c3e50; font-weight: 800; text-transform: uppercase; letter-spacing: 1px; margin-bottom: 20px; margin-top: 0;}
+        .upload-group { display: flex; justify-content: space-between; gap: 20px; margin-bottom: 15px;}
+        .person-box { 
+            flex: 1; border: 2px dashed #b8c2cc; padding: 12px 10px; border-radius: 14px; 
+            background: #fafafa; transition: all 0.3s ease; position: relative; text-align: center;
+        }
+        .person-box:hover { border-color: #007bff; background: #f0f7ff;}
+        .person-box h4 { margin: 0 0 8px 0; color: #0056b3; font-size: 15px; font-weight: 700;}
+        .name-input {
+            width: 85%; padding: 6px 10px; margin: 6px auto; border: 1px solid #ced4da;
+            border-radius: 6px; font-size: 13px; outline: none; text-align: center; display: block;
+        }
+        .name-input:focus { border-color: #007bff; box-shadow: 0 0 4px rgba(0,123,255,0.2); }
+        .qty-area {
+            margin-top: 8px; background: #eee; padding: 8px; border-radius: 8px;
+            display: flex; flex-direction: column; gap: 6px;
+        }
+        .qty-row { display: flex; justify-content: space-between; align-items: center; font-size: 13px; font-weight: bold; color: #444;}
+        .qty-row input { width: 50px; text-align: center; padding: 4px; border-radius: 4px; border: 1px solid #ccc; font-weight: bold;}
+        .badge { color: white; padding: 3px 6px; border-radius: 4px; font-size: 11px;}
+        .bg-3x4 { background: #007bff; }
+        .bg-4x6 { background: #28a745; }
+        input[type="file"] { display: none; }
+        .custom-file-upload { 
+            display: inline-block; padding: 8px 12px; cursor: pointer; background-color: #edf2f7; 
+            color: #4a5568; border-radius: 8px; font-weight: 600; font-size: 12px; 
+            border: 1px solid #e2e8f0; width: 85%; margin: 0 auto;
+        }
+        .custom-file-upload:hover { background-color: #e2e8f0; }
+        .img-wrapper { position: relative; display: inline-block; margin-top: 8px; }
+        .preview { 
+            max-width: 80px; max-height: 100px; border-radius: 4px; box-shadow: 0 2px 6px rgba(0,0,0,0.1); 
+            border: 2px solid #fff; display: none; object-fit: cover;
+        }
+        .clear-btn { 
+            position: absolute; top: -8px; right: -8px; background: #ff4757; color: white; 
+            border: none; border-radius: 50%; width: 20px; height: 20px; font-size: 10px; 
+            font-weight: bold; cursor: pointer; display: none; align-items: center; justify-content: center;
+        }
+        .btn-group { display: flex; gap: 12px; justify-content: center; margin-top: 25px;}
+        .btn { 
+            border-radius: 50px; padding: 14px 20px; font-size: 14px; font-weight: 700; 
+            text-transform: uppercase; letter-spacing: 0.5px; cursor: pointer; color: white; border: none; 
+            box-shadow: 0 4px 15px rgba(0,0,0,0.1); transition: all 0.3s ease; flex: 1; 
+        }
+        #previewBtn { background: linear-gradient(135deg, #36D1DC 0%, #5B86E5 100%); }
+        #downloadBtn { background: linear-gradient(135deg, #11998e 0%, #38ef7d 100%); display: none; }
+        #directPrintBtn { background: linear-gradient(135deg, #FF416C 0%, #FF4B2B 100%); display: none; }
+        #previewContainer { display: none; margin-top: 30px; border-top: 2px dashed #e2e8f0; padding-top: 20px; }
+        #previewContainer h4 { color: #4a5568; margin-bottom: 20px; font-weight: 700;}
+        .a4-page-preview {
+            position: relative; width: 100%; max-width: 480px; background: white; 
+            box-shadow: 0 4px 15px rgba(0,0,0,0.2); margin: 0 auto 30px auto; 
+            border: 1px solid #ccc; overflow: hidden; border-radius: 4px;
+        }
+        .label-text-style {
+            position: absolute; width: 100%; text-align: center; color: #333;
+            font-family: Arial, sans-serif; font-weight: bold; overflow: hidden; white-space: nowrap;
+        }
+    </style>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+</head>
+<body>
+    <div class="container">
+        <h2>HỆ THỐNG XẾP IN HỒ SƠ CAO CẤP SMART STUDIO (16 NGƯỜI)</h2>
+        
+        <!-- Hàng 1: Người 1 & 2 -->
+        <div class="upload-group">
+            <div class="person-box">
+                <h4>👤 Người thứ 1</h4>
+                <input type="text" id="name1" class="name-input" placeholder="Nhập tên học viên...">
+                <label for="imgInput1" class="custom-file-upload" id="labelInput1">📁 Chọn Ảnh...</label>
+                <input type="file" id="imgInput1" accept="image/png, image/jpeg, image/jpg">
+                <center><div class="img-wrapper"><img id="preview1" class="preview" alt="Preview 1"><button id="clearBtn1" class="clear-btn">✖</button></div></center>
+                <div class="qty-area">
+                    <div class="qty-row"><span><span class="badge bg-3x4">3x4</span> SL:</span><input type="number" id="qty3x4_1" value="9" min="0" max="24"></div>
+                    <div class="qty-row"><span><span class="badge bg-4x6">4x6</span> SL:</span><input type="number" id="qty4x6_1" value="0" min="0" max="24"></div>
+                </div>
+            </div>
+            <div class="person-box">
+                <h4>👤 Người thứ 2</h4>
+                <input type="text" id="name2" class="name-input" placeholder="Nhập tên học viên...">
+                <label for="imgInput2" class="custom-file-upload" id="labelInput2">📁 Chọn Ảnh...</label>
+                <input type="file" id="imgInput2" accept="image/png, image/jpeg, image/jpg">
+                <center><div class="img-wrapper"><img id="preview2" class="preview" alt="Preview 2"><button id="clearBtn2" class="clear-btn">✖</button></div></center>
+                <div class="qty-area">
+                    <div class="qty-row"><span><span class="badge bg-3x4">3x4</span> SL:</span><input type="number" id="qty3x4_2" value="9" min="0" max="24"></div>
+                    <div class="qty-row"><span><span class="badge bg-4x6">4x6</span> SL:</span><input type="number" id="qty4x6_2" value="0" min="0" max="24"></div>
+                </div>
+            </div>
+        </div>
+        
+        <!-- Hàng 2: Người 3 & 4 -->
+        <div class="upload-group">
+            <div class="person-box">
+                <h4>👤 Người thứ 3</h4>
+                <input type="text" id="name3" class="name-input" placeholder="Nhập tên học viên...">
+                <label for="imgInput3" class="custom-file-upload" id="labelInput3">📁 Chọn Ảnh...</label>
+                <input type="file" id="imgInput3" accept="image/png, image/jpeg, image/jpg">
+                <center><div class="img-wrapper"><img id="preview3" class="preview" alt="Preview 3"><button id="clearBtn3" class="clear-btn">✖</button></div></center>
+                <div class="qty-area">
+                    <div class="qty-row"><span><span class="badge bg-3x4">3x4</span> SL:</span><input type="number" id="qty3x4_3" value="0" min="0" max="24"></div>
+                    <div class="qty-row"><span><span class="badge bg-4x6">4x6</span> SL:</span><input type="number" id="qty4x6_3" value="0" min="0" max="24"></div>
+                </div>
+            </div>
+            <div class="person-box">
+                <h4>👤 Người thứ 4</h4>
+                <input type="text" id="name4" class="name-input" placeholder="Nhập tên học viên...">
+                <label for="imgInput4" class="custom-file-upload" id="labelInput4">📁 Chọn Ảnh...</label>
+                <input type="file" id="imgInput4" accept="image/png, image/jpeg, image/jpg">
+                <center><div class="img-wrapper"><img id="preview4" class="preview" alt="Preview 4"><button id="clearBtn4" class="clear-btn">✖</button></div></center>
+                <div class="qty-area">
+                    <div class="qty-row"><span><span class="badge bg-3x4">3x4</span> SL:</span><input type="number" id="qty3x4_4" value="0" min="0" max="24"></div>
+                    <div class="qty-row"><span><span class="badge bg-4x6">4x6</span> SL:</span><input type="number" id="qty4x6_4" value="0" min="0" max="24"></div>
+                </div>
+            </div>
+        </div>
 
-    preview_items = [c for c in cards_data if c["image"] is not None][:6]
-    if preview_items:
-        st.write("**Xem trước ảnh sau khi tự động nắn thẳng & crop chuẩn khung thẻ:**")
-        cols = st.columns(len(preview_items))
-        for col, item in zip(cols, preview_items):
-            with col:
-                st.image(item["image"], caption=f"{item['name']}\n({clean_course_label(course_override) if course_override.strip() else clean_course_label(item['course'])})", use_container_width=True)
+        <!-- Hàng 3: Người 5 & 6 -->
+        <div class="upload-group">
+            <div class="person-box">
+                <h4>👤 Người thứ 5</h4>
+                <input type="text" id="name5" class="name-input" placeholder="Nhập tên học viên...">
+                <label for="imgInput5" class="custom-file-upload" id="labelInput5">📁 Chọn Ảnh...</label>
+                <input type="file" id="imgInput5" accept="image/png, image/jpeg, image/jpg">
+                <center><div class="img-wrapper"><img id="preview5" class="preview" alt="Preview 5"><button id="clearBtn5" class="clear-btn">✖</button></div></center>
+                <div class="qty-area">
+                    <div class="qty-row"><span><span class="badge bg-3x4">3x4</span> SL:</span><input type="number" id="qty3x4_5" value="0" min="0" max="24"></div>
+                    <div class="qty-row"><span><span class="badge bg-4x6">4x6</span> SL:</span><input type="number" id="qty4x6_5" value="0" min="0" max="24"></div>
+                </div>
+            </div>
+            <div class="person-box">
+                <h4>👤 Người thứ 6</h4>
+                <input type="text" id="name6" class="name-input" placeholder="Nhập tên học viên...">
+                <label for="imgInput6" class="custom-file-upload" id="labelInput6">📁 Chọn Ảnh...</label>
+                <input type="file" id="imgInput6" accept="image/png, image/jpeg, image/jpg">
+                <center><div class="img-wrapper"><img id="preview6" class="preview" alt="Preview 6"><button id="clearBtn6" class="clear-btn">✖</button></div></center>
+                <div class="qty-area">
+                    <div class="qty-row"><span><span class="badge bg-3x4">3x4</span> SL:</span><input type="number" id="qty3x4_6" value="0" min="0" max="24"></div>
+                    <div class="qty-row"><span><span class="badge bg-4x6">4x6</span> SL:</span><input type="number" id="qty4x6_6" value="0" min="0" max="24"></div>
+                </div>
+            </div>
+        </div>
 
-    if cards_data:
-        docx_bytes = build_cards_docx(cards_data, course_override=course_override)
-        out_name = f"THE_HOC_VIEN_{(course_override or selected_sheet).replace(' ', '_')}.docx"
-        st.download_button(
-            label="📥 TẢI FILE WORD (.DOCX) ĐỂ IN THẺ NGAY",
-            data=docx_bytes,
-            file_name=out_name,
-            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            type="primary",
-            use_container_width=True
-        )
+        <!-- Hàng 4: Người 7 & 8 -->
+        <div class="upload-group">
+            <div class="person-box">
+                <h4>👤 Người thứ 7</h4>
+                <input type="text" id="name7" class="name-input" placeholder="Nhập tên học viên...">
+                <label for="imgInput7" class="custom-file-upload" id="labelInput7">📁 Chọn Ảnh...</label>
+                <input type="file" id="imgInput7" accept="image/png, image/jpeg, image/jpg">
+                <center><div class="img-wrapper"><img id="preview7" class="preview" alt="Preview 7"><button id="clearBtn7" class="clear-btn">✖</button></div></center>
+                <div class="qty-area">
+                    <div class="qty-row"><span><span class="badge bg-3x4">3x4</span> SL:</span><input type="number" id="qty3x4_7" value="0" min="0" max="24"></div>
+                    <div class="qty-row"><span><span class="badge bg-4x6">4x6</span> SL:</span><input type="number" id="qty4x6_7" value="0" min="0" max="24"></div>
+                </div>
+            </div>
+            <div class="person-box">
+                <h4>👤 Người thứ 8</h4>
+                <input type="text" id="name8" class="name-input" placeholder="Nhập tên học viên...">
+                <label for="imgInput8" class="custom-file-upload" id="labelInput8">📁 Chọn Ảnh...</label>
+                <input type="file" id="imgInput8" accept="image/png, image/jpeg, image/jpg">
+                <center><div class="img-wrapper"><img id="preview8" class="preview" alt="Preview 8"><button id="clearBtn8" class="clear-btn">✖</button></div></center>
+                <div class="qty-area">
+                    <div class="qty-row"><span><span class="badge bg-3x4">3x4</span> SL:</span><input type="number" id="qty3x4_8" value="0" min="0" max="24"></div>
+                    <div class="qty-row"><span><span class="badge bg-4x6">4x6</span> SL:</span><input type="number" id="qty4x6_8" value="0" min="0" max="24"></div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Hàng 5: Người 9 & 10 -->
+        <div class="upload-group">
+            <div class="person-box">
+                <h4>👤 Người thứ 9</h4>
+                <input type="text" id="name9" class="name-input" placeholder="Nhập tên học viên...">
+                <label for="imgInput9" class="custom-file-upload" id="labelInput9">📁 Chọn Ảnh...</label>
+                <input type="file" id="imgInput9" accept="image/png, image/jpeg, image/jpg">
+                <center><div class="img-wrapper"><img id="preview9" class="preview" alt="Preview 9"><button id="clearBtn9" class="clear-btn">✖</button></div></center>
+                <div class="qty-area">
+                    <div class="qty-row"><span><span class="badge bg-3x4">3x4</span> SL:</span><input type="number" id="qty3x4_9" value="0" min="0" max="24"></div>
+                    <div class="qty-row"><span><span class="badge bg-4x6">4x6</span> SL:</span><input type="number" id="qty4x6_9" value="0" min="0" max="24"></div>
+                </div>
+            </div>
+            <div class="person-box">
+                <h4>👤 Người thứ 10</h4>
+                <input type="text" id="name10" class="name-input" placeholder="Nhập tên học viên...">
+                <label for="imgInput10" class="custom-file-upload" id="labelInput10">📁 Chọn Ảnh...</label>
+                <input type="file" id="imgInput10" accept="image/png, image/jpeg, image/jpg">
+                <center><div class="img-wrapper"><img id="preview10" class="preview" alt="Preview 10"><button id="clearBtn10" class="clear-btn">✖</button></div></center>
+                <div class="qty-area">
+                    <div class="qty-row"><span><span class="badge bg-3x4">3x4</span> SL:</span><input type="number" id="qty3x4_10" value="0" min="0" max="24"></div>
+                    <div class="qty-row"><span><span class="badge bg-4x6">4x6</span> SL:</span><input type="number" id="qty4x6_10" value="0" min="0" max="24"></div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Hàng 6: Người 11 & 12 -->
+        <div class="upload-group">
+            <div class="person-box">
+                <h4>👤 Người thứ 11</h4>
+                <input type="text" id="name11" class="name-input" placeholder="Nhập tên học viên...">
+                <label for="imgInput11" class="custom-file-upload" id="labelInput11">📁 Chọn Ảnh...</label>
+                <input type="file" id="imgInput11" accept="image/png, image/jpeg, image/jpg">
+                <center><div class="img-wrapper"><img id="preview11" class="preview" alt="Preview 11"><button id="clearBtn11" class="clear-btn">✖</button></div></center>
+                <div class="qty-area">
+                    <div class="qty-row"><span><span class="badge bg-3x4">3x4</span> SL:</span><input type="number" id="qty3x4_11" value="0" min="0" max="24"></div>
+                    <div class="qty-row"><span><span class="badge bg-4x6">4x6</span> SL:</span><input type="number" id="qty4x6_11" value="0" min="0" max="24"></div>
+                </div>
+            </div>
+            <div class="person-box">
+                <h4>👤 Người thứ 12</h4>
+                <input type="text" id="name12" class="name-input" placeholder="Nhập tên học viên...">
+                <label for="imgInput12" class="custom-file-upload" id="labelInput12">📁 Chọn Ảnh...</label>
+                <input type="file" id="imgInput12" accept="image/png, image/jpeg, image/jpg">
+                <center><div class="img-wrapper"><img id="preview12" class="preview" alt="Preview 12"><button id="clearBtn12" class="clear-btn">✖</button></div></center>
+                <div class="qty-area">
+                    <div class="qty-row"><span><span class="badge bg-3x4">3x4</span> SL:</span><input type="number" id="qty3x4_12" value="0" min="0" max="24"></div>
+                    <div class="qty-row"><span><span class="badge bg-4x6">4x6</span> SL:</span><input type="number" id="qty4x6_12" value="0" min="0" max="24"></div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Hàng 7: Người 13 & 14 -->
+        <div class="upload-group">
+            <div class="person-box">
+                <h4>👤 Người thứ 13</h4>
+                <input type="text" id="name13" class="name-input" placeholder="Nhập tên học viên...">
+                <label for="imgInput13" class="custom-file-upload" id="labelInput13">📁 Chọn Ảnh...</label>
+                <input type="file" id="imgInput13" accept="image/png, image/jpeg, image/jpg">
+                <center><div class="img-wrapper"><img id="preview13" class="preview" alt="Preview 13"><button id="clearBtn13" class="clear-btn">✖</button></div></center>
+                <div class="qty-area">
+                    <div class="qty-row"><span><span class="badge bg-3x4">3x4</span> SL:</span><input type="number" id="qty3x4_13" value="0" min="0" max="24"></div>
+                    <div class="qty-row"><span><span class="badge bg-4x6">4x6</span> SL:</span><input type="number" id="qty4x6_13" value="0" min="0" max="24"></div>
+                </div>
+            </div>
+            <div class="person-box">
+                <h4>👤 Người thứ 14</h4>
+                <input type="text" id="name14" class="name-input" placeholder="Nhập tên học viên...">
+                <label for="imgInput14" class="custom-file-upload" id="labelInput14">📁 Chọn Ảnh...</label>
+                <input type="file" id="imgInput14" accept="image/png, image/jpeg, image/jpg">
+                <center><div class="img-wrapper"><img id="preview14" class="preview" alt="Preview 14"><button id="clearBtn14" class="clear-btn">✖</button></div></center>
+                <div class="qty-area">
+                    <div class="qty-row"><span><span class="badge bg-3x4">3x4</span> SL:</span><input type="number" id="qty3x4_14" value="0" min="0" max="24"></div>
+                    <div class="qty-row"><span><span class="badge bg-4x6">4x6</span> SL:</span><input type="number" id="qty4x6_14" value="0" min="0" max="24"></div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Hàng 8: Người 15 & 16 -->
+        <div class="upload-group">
+            <div class="person-box">
+                <h4>👤 Người thứ 15</h4>
+                <input type="text" id="name15" class="name-input" placeholder="Nhập tên học viên...">
+                <label for="imgInput15" class="custom-file-upload" id="labelInput15">📁 Chọn Ảnh...</label>
+                <input type="file" id="imgInput15" accept="image/png, image/jpeg, image/jpg">
+                <center><div class="img-wrapper"><img id="preview15" class="preview" alt="Preview 15"><button id="clearBtn15" class="clear-btn">✖</button></div></center>
+                <div class="qty-area">
+                    <div class="qty-row"><span><span class="badge bg-3x4">3x4</span> SL:</span><input type="number" id="qty3x4_15" value="0" min="0" max="24"></div>
+                    <div class="qty-row"><span><span class="badge bg-4x6">4x6</span> SL:</span><input type="number" id="qty4x6_15" value="0" min="0" max="24"></div>
+                </div>
+            </div>
+            <div class="person-box">
+                <h4>👤 Người thứ 16</h4>
+                <input type="text" id="name16" class="name-input" placeholder="Nhập tên học viên...">
+                <label for="imgInput16" class="custom-file-upload" id="labelInput16">📁 Chọn Ảnh...</label>
+                <input type="file" id="imgInput16" accept="image/png, image/jpeg, image/jpg">
+                <center><div class="img-wrapper"><img id="preview16" class="preview" alt="Preview 16"><button id="clearBtn16" class="clear-btn">✖</button></div></center>
+                <div class="qty-area">
+                    <div class="qty-row"><span><span class="badge bg-3x4">3x4</span> SL:</span><input type="number" id="qty3x4_16" value="0" min="0" max="24"></div>
+                    <div class="qty-row"><span><span class="badge bg-4x6">4x6</span> SL:</span><input type="number" id="qty4x6_16" value="0" min="0" max="24"></div>
+                </div>
+            </div>
+        </div>
+
+        <div class="btn-group">
+            <button id="previewBtn" class="btn">👁️ Xem Trước Bản Xếp</button>
+            <button id="downloadBtn" class="btn">⬇️ Tải Xuống PDF</button>
+            <button id="directPrintBtn" class="btn">🖨️ Tiến Hành In</button>
+        </div>
+        <div id="previewContainer">
+            <h4>📄 MÔ PHỎNG TRANG IN CHUẨN A4</h4>
+            <div id="pdfIframeContainer"></div>
+        </div>
+    </div>
+    <script>
+        let dataStore = Array(17).fill(null);
+        let typeStore = Array(17).fill('JPEG');
+
+        function handleImageUpload(inputId, previewId, clearBtnId, labelId, personNum) {
+            document.getElementById(inputId).addEventListener('change', function(e) {
+                const file = e.target.files[0];
+                if (file) {
+                    typeStore[personNum] = (file.type === 'image/png') ? 'PNG' : 'JPEG';
+
+                    const reader = new FileReader();
+                    reader.onload = function(event) {
+                        dataStore[personNum] = event.target.result;
+
+                        const imgElement = document.getElementById(previewId);
+                        imgElement.src = event.target.result;
+                        imgElement.style.display = 'block';
+                        document.getElementById(clearBtnId).style.display = 'flex';
+                        document.getElementById(labelId).innerHTML = '🔄 Đổi Ảnh';
+                    }
+                    reader.readAsDataURL(file);
+                }
+            });
+            document.getElementById(clearBtnId).addEventListener('click', function() {
+                document.getElementById(inputId).value = "";
+                document.getElementById(previewId).style.display = 'none';
+                document.getElementById(previewId).src = "";
+                this.style.display = 'none';
+                document.getElementById(labelId).innerHTML = '📁 Chọn Ảnh...';
+                dataStore[personNum] = null;
+
+                document.getElementById('previewContainer').style.display = 'none';
+                document.getElementById('downloadBtn').style.display = 'none';
+                document.getElementById('directPrintBtn').style.display = 'none';
+            });
+        }
+
+        for(let i = 1; i <= 16; i++) {
+            handleImageUpload(`imgInput${i}`, `preview${i}`, `clearBtn${i}`, `labelInput${i}`, i);
+        }
+
+        function getPersonsData() {
+            let list = [];
+            for(let i = 1; i <= 16; i++) {
+                let q3x4 = parseInt(document.getElementById(`qty3x4_${i}`).value) || 0;
+                let q4x6 = parseInt(document.getElementById(`qty4x6_${i}`).value) || 0;
+                let pName = document.getElementById(`name${i}`).value.trim();
+                if (dataStore[i] && (q3x4 > 0 || q4x6 > 0)) {
+                    list.push({ data: dataStore[i], type: typeStore[i], qty3x4: q3x4, qty4x6: q4x6, name: pName });
+                }
+            }
+            return list;
+        }
+
+        function buildLayoutData(persons) {
+            const a4W = 210, a4H = 297;
+            let gapX = 0.6, gapY = 0.6, marginX = 5, marginY = 3;
+            let pages = [], currentPage = [], curX = marginX, curY = marginY;
+            let maxRowHeight = 0;
+
+            let allItems = [];
+            persons.forEach((person) => {
+                for (let i = 0; i < person.qty3x4; i++) {
+                    allItems.push({ data: person.data, type: person.type, w: 30, h: 40, name: person.name });
+                }
+                for (let i = 0; i < person.qty4x6; i++) {
+                    allItems.push({ data: person.data, type: person.type, w: 40, h: 60, name: person.name });
+                }
+            });
+
+            allItems.forEach((item) => {
+                if (curX + item.w > a4W - marginX) {
+                    curX = marginX;
+                    curY += maxRowHeight + gapY;
+                    maxRowHeight = 0;
+                }
+
+                if (curY + item.h > a4H - marginY) {
+                    pages.push(currentPage);
+                    currentPage = [];
+                    curX = marginX;
+                    curY = marginY;
+                    maxRowHeight = 0;
+                }
+
+                currentPage.push({ data: item.data, type: item.type, x: curX, y: curY, w: item.w, h: item.h, name: item.name });
+
+                if (item.h > maxRowHeight) {
+                    maxRowHeight = item.h;
+                }
+
+                curX += item.w + gapX;
+            });
+
+            if (currentPage.length > 0) pages.push(currentPage);
+            return pages;
+        }
+
+        document.getElementById('previewBtn').addEventListener('click', function() {
+            let persons = getPersonsData();
+            if (persons.length === 0) return alert("Vui lòng tải ảnh lên và nhập số lượng!");
+            let pages = buildLayoutData(persons);
+            let pagesHtml = '';
+
+            pages.forEach(page => {
+                pagesHtml += `<div class="a4-page-preview" style="aspect-ratio: 210/297; border: 1px solid #777; background:#fff; margin-bottom:20px; position:relative;">`;
+                page.forEach(img => {
+                    let pLeft = (img.x / 210) * 100 + '%';
+                    let pTop = (img.y / 297) * 100 + '%';
+                    let pWidth = (img.w / 210) * 100 + '%';
+                    let pHeight = (img.h / 297) * 100 + '%';
+                    pagesHtml += `<img src="${img.data}" style="position: absolute; left: ${pLeft}; top: ${pTop}; width: ${pWidth}; height: ${pHeight}; object-fit: cover; border: 1px solid #E5E5E5; box-sizing: border-box;">`;
+                    if (img.name) {
+                        let labelTop = ((img.y + img.h - 3.2) / 297) * 100 + '%';
+                        let labelFontSize = (img.w === 30) ? '8px' : '9px';
+                        pagesHtml += `<div class="label-text-style" style="left: ${pLeft}; top: ${labelTop}; font-size: ${labelFontSize}; background: rgba(255,255,255,0.8); height:13px; line-height:13px;">${img.name}</div>`;
+                    }
+                });
+                pagesHtml += `</div>`;
+            });
+            document.getElementById('pdfIframeContainer').innerHTML = pagesHtml;
+            document.getElementById('previewContainer').style.display = 'block';
+            document.getElementById('downloadBtn').style.display = 'inline-block';
+            document.getElementById('directPrintBtn').style.display = 'inline-block';
+        });
+
+        function generateJsPDFObject() {
+            let persons = getPersonsData();
+            const { jsPDF } = window.jspdf;
+            let doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+            let pages = buildLayoutData(persons);
+            pages.forEach((page, pageIdx) => {
+                if (pageIdx > 0) doc.addPage();
+                page.forEach(img => {
+                    doc.addImage(img.data, img.type, img.x, img.y, img.w, img.h);
+                    doc.setDrawColor(225, 225, 225); doc.setLineWidth(0.08); doc.rect(img.x, img.y, img.w, img.h, 'S');
+                    if (img.name) {
+                        doc.setFillColor(255, 255, 255); doc.rect(img.x + 0.2, img.y + img.h - 3.0, img.w - 0.4, 2.8, 'F');
+                        doc.setTextColor(60, 60, 60); let fSize = (img.w === 30) ? 5.5 : 6.5;
+                        doc.setFontSize(fSize); doc.setFont("Helvetica", "bold");
+                        doc.text(img.name, img.x + (img.w / 2), img.y + img.h - 0.8, { align: 'center' });
+                    }
+                });
+            });
+            return doc;
+        }
+
+        document.getElementById('downloadBtn').addEventListener('click', function() { generateJsPDFObject().save('SmartStudio_Print_Layout.pdf'); });
+        document.getElementById('directPrintBtn').addEventListener('click', function() {
+            let doc = generateJsPDFObject(); const blobUrl = doc.output('bloburl'); const printWindow = window.open(blobUrl, '_blank');
+            if (printWindow) { printWindow.onload = function() { printWindow.focus(); printWindow.print(); }; }
+            else { alert("Vui lòng cho phép Pop-up trên trình duyệt để in trực tiếp!"); }
+        });
+    </script>
+</body>
+</html>"""
+
+components.html(html_code, height=2700, scrolling=True)
