@@ -428,7 +428,8 @@ html_code = """<!DOCTYPE html>
                     let pTop = (img.y / 297) * 100 + '%';
                     let pWidth = (img.w / 210) * 100 + '%';
                     let pHeight = (img.h / 297) * 100 + '%';
-                    pagesHtml += `<img src="${img.data}" style="position: absolute; left: ${pLeft}; top: ${pTop}; width: ${pWidth}; height: ${pHeight}; object-fit: cover; border: 1px solid #E5E5E5; box-sizing: border-box;">`;
+                    // Giữ nguyên tỷ lệ ảnh gốc, không kéo giãn khuôn mặt trong khung 4x6.
+                    pagesHtml += `<img src="${img.data}" style="position: absolute; left: ${pLeft}; top: ${pTop}; width: ${pWidth}; height: ${pHeight}; object-fit: contain; background: #fff; border: 1px solid #E5E5E5; box-sizing: border-box;">`;
                     if (img.name) {
                         let labelTop = ((img.y + img.h - 3.2) / 297) * 100 + '%';
                         let labelFontSize = (img.w === 30) ? '8px' : '9px';
@@ -443,6 +444,31 @@ html_code = """<!DOCTYPE html>
             document.getElementById('directPrintBtn').style.display = 'inline-block';
         });
 
+        // Vẽ ảnh theo đúng tỷ lệ gốc bên trong khung in.
+        // Với ảnh 4x6 (40x60 mm), ảnh được căn giữa và chừa nền trắng nếu tỷ lệ ảnh gốc khác 2:3.
+        function addImageWithoutDistortion(doc, img) {
+            const props = doc.getImageProperties(img.data);
+            const sourceRatio = props.width / props.height;
+            const frameRatio = img.w / img.h;
+
+            let drawW = img.w;
+            let drawH = img.h;
+
+            if (sourceRatio > frameRatio) {
+                drawW = img.w;
+                drawH = drawW / sourceRatio;
+            } else {
+                drawH = img.h;
+                drawW = drawH * sourceRatio;
+            }
+
+            const drawX = img.x + (img.w - drawW) / 2;
+            const drawY = img.y + (img.h - drawH) / 2;
+            doc.setFillColor(255, 255, 255);
+            doc.rect(img.x, img.y, img.w, img.h, 'F');
+            doc.addImage(img.data, img.type, drawX, drawY, drawW, drawH);
+        }
+
         function generateJsPDFObject() {
             let persons = getPersonsData();
             const { jsPDF } = window.jspdf;
@@ -451,7 +477,11 @@ html_code = """<!DOCTYPE html>
             pages.forEach((page, pageIdx) => {
                 if (pageIdx > 0) doc.addPage();
                 page.forEach(img => {
-                    doc.addImage(img.data, img.type, img.x, img.y, img.w, img.h);
+                    if (img.w === 40 && img.h === 60) {
+                        addImageWithoutDistortion(doc, img);
+                    } else {
+                        doc.addImage(img.data, img.type, img.x, img.y, img.w, img.h);
+                    }
                     doc.setDrawColor(225, 225, 225); doc.setLineWidth(0.08); doc.rect(img.x, img.y, img.w, img.h, 'S');
                     if (img.name) {
                         doc.setFillColor(255, 255, 255); doc.rect(img.x + 0.2, img.y + img.h - 3.0, img.w - 0.4, 2.8, 'F');
