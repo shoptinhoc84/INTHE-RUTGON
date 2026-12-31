@@ -1,7 +1,1 @@
 streamlit
-pandas
-openpyxl
-python-docx
-opencv-python-headless
-pillow
-numpy
